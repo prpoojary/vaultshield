@@ -1,0 +1,122 @@
+name: VaultShield CI Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  security-scan:
+    name: SAST Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install bandit
+
+      - name: Run Bandit SAST scan
+        run: |
+          bandit -r app/ -ll -f json -o bandit-report.json || true
+          bandit -r app/ -ll
+
+      - name: Upload scan report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandit-report
+          path: bandit-report.json
+
+  secrets-scan:
+    name: Secrets Leak Detection
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for leaked secrets with TruffleHog
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          extra_args: --only-verified
+
+  vault-integration:
+    name: Vault Integration Test
+    runs-on: ubuntu-latest
+    needs: [security-scan, secrets-scan]
+
+    services:
+      vault:
+        image: hashicorp/vault:1.16
+        ports:
+          - 8200:8200
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: root
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        options: >-
+          --cap-add=IPC_LOCK
+          --health-cmd "vault status"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      postgres:
+        image: postgres:15
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_USER: vault_admin
+          POSTGRES_PASSWORD: admin_pass
+          POSTGRES_DB: appdb
+        options: >-
+          --health-cmd "pg_isready -U vault_admin"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Install Vault CLI
+        run: |
+          wget -q https://releases.hashicorp.com/vault/1.16.0/vault_1.16.0_linux_amd64.zip
+          unzip -q vault_1.16.0_linux_amd64.zip
+          sudo mv vault /usr/local/bin/
+
+      - name: Run Vault setup
+        env:
+          VAULT_ADDR: http://127.0.0.1:8200
+          VAULT_TOKEN: root
+        run: bash vault/setup.sh
+
+      - name: Run secrets client test
+        env:
+          VAULT_ADDR: http://127.0.0.1:8200
+        run: |
+          # Get AppRole credentials from Vault
+          ROLE_ID=$(vault read -field=role_id auth/approle/role/myapp/role-id)
+          SECRET_ID=$(vault write -f -field=secret_id auth/approle/role/myapp/secret-id)
+
+          export VAULT_ROLE_ID=$ROLE_ID
+          export VAULT_SECRET_ID=$SECRET_ID
+          export DB_HOST=localhost
+
+          python app/secrets_client.py
